@@ -33,6 +33,7 @@ defmodule JSONAPIPlug.Normalizer do
 
   alias JSONAPIPlug.{
     Document,
+    Document.AtomicOperation,
     Document.JSONAPIObject,
     Document.RelationshipObject,
     Document.ResourceIdentifierObject,
@@ -91,6 +92,82 @@ defmodule JSONAPIPlug.Normalizer do
     |> denormalize_attributes(resource_object, resource, conn)
     |> denormalize_relationships(resource_object, document, resource, conn)
   end
+
+  @doc false
+  @spec denormalize_operations(Document.operations(), Conn.t()) :: [map()]
+  def denormalize_operations(operations, conn) do
+    operations
+    |> Enum.with_index()
+    |> Enum.map(fn {operation, index} ->
+      AtomicOperation.with_pointer(index, fn -> denormalize_operation(operation, conn) end)
+    end)
+  end
+
+  defp denormalize_operation(operation, %Conn{private: %{jsonapi_plug: jsonapi_plug}} = conn) do
+    %AtomicOperation{op: op, ref: ref, href: href, data: data} = operation
+    resource_data = if match?(%ResourceObject{}, data), do: data
+    type = (ref && ref.type) || (resource_data && resource_data.type)
+    params = denormalize_operation_params(type, operation, resource_data, jsonapi_plug, conn)
+
+    normalized = %{op: op, type: type, params: params, ref: ref, href: href, meta: operation.meta}
+    if operation.data_present?, do: Map.put(normalized, :data, data), else: normalized
+  end
+
+  defp denormalize_operation_params(nil, _operation, _data, jsonapi_plug, _conn),
+    do: jsonapi_plug.config[:normalizer].resource_params()
+
+  defp denormalize_operation_params(type, operation, data, jsonapi_plug, conn) do
+    resource = resolve_resource_module(type, jsonapi_plug)
+    id = (operation.ref && operation.ref.id) || (data && data.id)
+
+    jsonapi_plug.config[:normalizer].resource_params()
+    |> denormalize_operation_id(id, operation, resource, jsonapi_plug)
+    |> denormalize_operation_data(operation.op, data, resource, conn)
+  end
+
+  defp resolve_resource_module(type, %JSONAPIPlug{} = jsonapi_plug) do
+    case Map.get(jsonapi_plug.resource_types || %{}, type) do
+      nil ->
+        raise InvalidDocument,
+          message: "Unknown resource type '#{type}' in atomic operation",
+          reference: "https://jsonapi.org/ext/atomic/"
+
+      module ->
+        struct(module)
+    end
+  end
+
+  defp denormalize_operation_id(params, id, operation, resource, jsonapi_plug) do
+    if operation.op == "add" and
+         match?(%ResourceObject{id: id} when not is_nil(id), operation.data) and
+         not jsonapi_plug.config[:client_generated_ids] do
+      raise InvalidDocument,
+        status: :forbidden,
+        message: "This endpoint does not accept client-generated IDs",
+        reference: "https://jsonapi.org/ext/atomic/"
+    end
+
+    if id,
+      do:
+        jsonapi_plug.config[:normalizer].denormalize_attribute(
+          params,
+          Resource.id_attribute(resource),
+          id
+        ),
+      else: params
+  end
+
+  defp denormalize_operation_data(params, op, %ResourceObject{} = data, resource, conn)
+       when op in ["add", "update"] do
+    params =
+      params
+      |> denormalize_attributes(data, resource, conn)
+      |> denormalize_relationships(data, %Document{}, resource, conn)
+
+    if op == "add" and data.lid, do: Map.put(params, "lid", data.lid), else: params
+  end
+
+  defp denormalize_operation_data(params, _op, _data, _resource, _conn), do: params
 
   defp denormalize_id(
          params,
@@ -398,17 +475,27 @@ defmodule JSONAPIPlug.Normalizer do
 
   defp normalize_data(conn, resource, options), do: normalize_resource(conn, resource, options)
 
-  defp normalize_resource(conn, resource, options) do
+  @doc false
+  @spec normalize_atomic_result(Conn.t(), Resource.t(), Resource.options()) :: ResourceObject.t()
+  def normalize_atomic_result(conn, resource, options),
+    do: normalize_resource(conn, resource, options, false)
+
+  defp normalize_resource(conn, resource, options, self_links? \\ true) do
     %ResourceObject{
       id: normalize_id(resource),
       type: Resource.type(resource),
       attributes: normalize_attributes(conn, resource, options),
-      relationships: normalize_relationships(conn, resource, options),
-      links:
-        Map.put(Links.links(resource, conn) || %{}, :self, JSONAPIPlug.url_for(resource, conn)),
+      relationships: normalize_relationships(conn, resource, self_links?),
+      links: resource_links(conn, resource, self_links?),
       meta: Meta.meta(resource, conn)
     }
   end
+
+  defp resource_links(conn, resource, true) do
+    Map.put(Links.links(resource, conn) || %{}, :self, JSONAPIPlug.url_for(resource, conn))
+  end
+
+  defp resource_links(conn, resource, false), do: Links.links(resource, conn)
 
   defp normalize_id(resource),
     do: Map.get(resource, Resource.id_attribute(resource)) |> to_string()
@@ -440,7 +527,7 @@ defmodule JSONAPIPlug.Normalizer do
   defp normalize_relationships(
          %Conn{private: %{jsonapi_plug: %JSONAPIPlug{} = jsonapi_plug}} = conn,
          resource,
-         _options
+         self_links?
        ) do
     Resource.relationships(resource)
     |> requested_fields(resource, conn)
@@ -471,19 +558,25 @@ defmodule JSONAPIPlug.Normalizer do
             %RelationshipObject{
               data: normalize_relationship(conn, related_resource),
               meta: Meta.meta(resource, conn),
-              links: %{
-                self:
-                  JSONAPIPlug.url_for_relationship(
-                    resource,
-                    conn,
-                    URI.encode(name, &URI.char_unreserved?/1)
-                  )
-              }
+              links: relationship_links(conn, resource, name, self_links?)
             }
           }
       end
     end)
   end
+
+  defp relationship_links(conn, resource, name, true) do
+    %{
+      self:
+        JSONAPIPlug.url_for_relationship(
+          resource,
+          conn,
+          URI.encode(name, &URI.char_unreserved?/1)
+        )
+    }
+  end
+
+  defp relationship_links(_conn, _resource, _name, false), do: nil
 
   defp normalize_relationship(conn, resources) when is_list(resources),
     do: Enum.map(resources, &normalize_relationship(conn, &1))

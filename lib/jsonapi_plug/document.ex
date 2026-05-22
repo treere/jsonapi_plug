@@ -9,6 +9,7 @@ defmodule JSONAPIPlug.Document do
   """
 
   alias JSONAPIPlug.{
+    Document.AtomicOperation,
     Document.ErrorObject,
     Document.JSONAPIObject,
     Document.LinkObject,
@@ -64,6 +65,20 @@ defmodule JSONAPIPlug.Document do
   @type links :: %{atom() => LinkObject.t()}
 
   @typedoc """
+  JSON:API Atomic Operations
+
+  https://jsonapi.org/ext/atomic/
+  """
+  @type operations :: [AtomicOperation.t()]
+
+  @typedoc """
+  JSON:API Atomic Results
+
+  https://jsonapi.org/ext/atomic/
+  """
+  @type results :: [%{optional(:data) => ResourceObject.t(), optional(:meta) => meta()}]
+
+  @typedoc """
   JSON:API Document
 
   https://jsonapi.org/format/#document-structure
@@ -75,9 +90,21 @@ defmodule JSONAPIPlug.Document do
           included: included() | nil,
           jsonapi: jsonapi() | nil,
           links: links() | nil,
-          meta: meta() | nil
+          meta: meta() | nil,
+          operations: operations() | nil,
+          results: results() | nil
         }
-  defstruct [:data, :errors, :included, :jsonapi, :links, :meta, data_present?: false]
+  defstruct [
+    :data,
+    :errors,
+    :included,
+    :jsonapi,
+    :links,
+    :meta,
+    :operations,
+    :results,
+    data_present?: false
+  ]
 
   @doc """
   Deserialize JSON:API Document
@@ -97,6 +124,72 @@ defmodule JSONAPIPlug.Document do
       meta: deserialize_meta(data)
     }
   end
+
+  @doc "Deserializes a document using the Atomic Operations extension."
+  @spec deserialize_atomic(payload()) :: t() | no_return()
+  def deserialize_atomic(data) when is_map(data) do
+    if Map.has_key?(data, "data") or Map.has_key?(data, "included") do
+      invalid_atomic("Atomic documents cannot contain 'data' or 'included'")
+    end
+
+    case {Map.fetch(data, "atomic:operations"), Map.fetch(data, "atomic:results")} do
+      {{:ok, operations}, :error} ->
+        reject_atomic_errors(data)
+        %{deserialize(data) | operations: deserialize_operations(operations)}
+
+      {:error, {:ok, results}} ->
+        reject_atomic_errors(data)
+        %{deserialize(data) | results: deserialize_results(results)}
+
+      {:error, :error} ->
+        deserialize(data)
+
+      _ ->
+        invalid_atomic("Atomic documents cannot contain both operations and results")
+    end
+  end
+
+  def deserialize_atomic(_data), do: invalid_atomic("Atomic documents must be JSON objects")
+
+  defp reject_atomic_errors(data) do
+    if Map.has_key?(data, "errors"),
+      do: invalid_atomic("Atomic operations and results cannot coexist with 'errors'")
+  end
+
+  defp deserialize_operations([_ | _] = operations) do
+    {operations, _lids} =
+      operations
+      |> Enum.with_index()
+      |> Enum.map_reduce(MapSet.new(), fn {operation, index}, lids ->
+        operation =
+          AtomicOperation.with_pointer(index, fn ->
+            AtomicOperation.deserialize(operation, lids)
+          end)
+
+        case operation do
+          %AtomicOperation{op: "add", data: %ResourceObject{type: type, lid: lid}}
+          when is_binary(lid) ->
+            {operation, MapSet.put(lids, {type, lid})}
+
+          _ ->
+            {operation, lids}
+        end
+      end)
+
+    operations
+  end
+
+  defp deserialize_operations(_operations),
+    do: invalid_atomic("'atomic:operations' must be a non-empty array")
+
+  defp deserialize_results([_ | _] = results),
+    do: Enum.map(results, &AtomicOperation.deserialize_result/1)
+
+  defp deserialize_results(_results),
+    do: invalid_atomic("'atomic:results' must be a non-empty array")
+
+  defp invalid_atomic(message),
+    do: raise(InvalidDocument, message: message, reference: "https://jsonapi.org/ext/atomic/")
 
   defp deserialize_data(%{"data" => _data, "errors" => _errors}) do
     raise InvalidDocument,
@@ -167,6 +260,15 @@ defmodule JSONAPIPlug.Document do
   it and returns the struct if valid.
   """
   @spec serialize(t()) :: t() | no_return()
+  def serialize(%__MODULE__{results: results} = document) when not is_nil(results) do
+    if (document.data_present? or document.data) || document.included || document.errors ||
+         document.operations do
+      invalid_atomic("Atomic results cannot coexist with data, included, errors or operations")
+    end
+
+    %{document | results: serialize_results(results)}
+  end
+
   def serialize(%__MODULE__{} = document) do
     %{
       document
@@ -185,6 +287,20 @@ defmodule JSONAPIPlug.Document do
     do: Enum.map(resources, &ResourceObject.serialize/1)
 
   defp serialize_data(nil), do: nil
+
+  defp serialize_results([_ | _] = results),
+    do: Enum.map(results, &serialize_result/1)
+
+  defp serialize_results(_results),
+    do: invalid_atomic("'atomic:results' must be a non-empty array")
+
+  defp serialize_result(%{data: %ResourceObject{} = resource} = result),
+    do: %{result | data: ResourceObject.serialize(resource)}
+
+  defp serialize_result(result) when is_map(result) and not is_map_key(result, :data), do: result
+
+  defp serialize_result(_result),
+    do: invalid_atomic("Atomic results must be objects with resource data or meta")
 
   defp serialize_errors(errors)
        when not is_nil(errors) and not is_list(errors) do
@@ -250,10 +366,23 @@ defimpl Jason.Encoder,
       document
       |> Map.from_struct()
       |> Enum.reduce({%{}, false}, fn
-        {:data_present?, present?}, {data, _} -> {data, present?}
-        {_key, nil}, acc -> acc
-        {key, %{} = map}, acc when key != :meta and map_size(map) == 0 -> acc
-        {key, value}, {data, present?} -> {Map.put(data, key, value), present?}
+        {:results, [_ | _] = results}, {data, present?} ->
+          {Map.put(data, "atomic:results", results), present?}
+
+        {key, _}, acc when key in [:operations, :results] ->
+          acc
+
+        {:data_present?, present?}, {data, _} ->
+          {data, present?}
+
+        {_key, nil}, acc ->
+          acc
+
+        {key, %{} = map}, acc when key != :meta and map_size(map) == 0 ->
+          acc
+
+        {key, value}, {data, present?} ->
+          {Map.put(data, key, value), present?}
       end)
 
     data = if present?, do: Map.put_new(data, :data, nil), else: data

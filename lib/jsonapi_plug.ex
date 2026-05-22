@@ -22,9 +22,11 @@ defmodule JSONAPIPlug do
           fields: term(),
           filter: term(),
           include: term(),
+          operations: [map()] | nil,
           page: term(),
           params: Conn.params(),
           resource: Resource.t(),
+          resource_types: %{String.t() => module()} | nil,
           sort: term()
         }
   defstruct allowed_includes: nil,
@@ -33,9 +35,11 @@ defmodule JSONAPIPlug do
             fields: nil,
             filter: nil,
             include: nil,
+            operations: nil,
             page: nil,
             params: nil,
             resource: nil,
+            resource_types: nil,
             sort: nil
 
   @doc """
@@ -69,6 +73,100 @@ defmodule JSONAPIPlug do
     Normalizer.normalize(conn, resource_or_resources, meta, links, options)
     |> Document.serialize()
   end
+
+  @doc """
+  Render JSON:API Atomic Operations response
+
+  Renders the `atomic:results` document for a batch of atomic operations.
+  Accepts a list of `{resource_or_nil, meta_or_nil}` result tuples, one per operation.
+
+  Returns `nil` when all operations permit an empty result and all results are empty.
+  Send that as `204 No Content`; send a document as `200 OK`.
+  The caller must return resource data for a creation or update that changes
+  resource fields beyond those supplied in the request.
+
+  ## Examples
+
+      # In a controller handling POST /operations
+      results = Enum.map(conn.private.jsonapi_plug.operations, fn op ->
+        case op.op do
+          "add" -> {%Post{id: "1", title: "Hello"}, nil}
+          "remove" -> {nil, nil}
+        end
+      end)
+
+      case render_atomic(conn, results) do
+        nil -> send_resp(conn, 204, "")
+        document -> json(conn, document)
+      end
+  """
+  @spec render_atomic(
+          Conn.t(),
+          [{Resource.t() | nil, Document.meta() | nil}],
+          Resource.options()
+        ) :: Document.t() | nil | no_return()
+  def render_atomic(conn, results, options \\ [])
+
+  def render_atomic(%Conn{} = conn, results, options) when is_list(results) do
+    operations = conn.private.jsonapi_plug.operations
+
+    unless is_list(operations) and operations != [] and length(results) == length(operations) do
+      invalid_atomic_result("There must be one atomic result for each requested operation")
+    end
+
+    results =
+      Enum.zip_with(operations, results, fn operation, result ->
+        serialize_atomic_result(conn, operation, result, options)
+      end)
+
+    if Enum.all?(results, &(map_size(&1) == 0)) do
+      nil
+    else
+      Document.serialize(%Document{results: results})
+    end
+  end
+
+  defp serialize_atomic_result(
+         _conn,
+         %{op: "add", data: %ResourceObject{id: nil}},
+         {nil, _meta},
+         _options
+       ),
+       do:
+         invalid_atomic_result(
+           "A creation without a client-generated id requires resource data in its result"
+         )
+
+  defp serialize_atomic_result(_conn, _operation, {nil, nil}, _options), do: %{}
+
+  defp serialize_atomic_result(_conn, _operation, {nil, meta}, _options) when is_map(meta),
+    do: %{meta: meta}
+
+  defp serialize_atomic_result(conn, operation, {resource, meta}, options)
+       when not is_nil(resource) and (is_nil(meta) or is_map(meta)) do
+    if operation.op == "remove" or
+         match?(%{ref: %{relationship: relationship}} when is_binary(relationship), operation) or
+         match?(%{data: data} when is_list(data) or is_nil(data), operation) do
+      invalid_atomic_result("A removal or relationship operation cannot return resource data")
+    end
+
+    resource_object = Normalizer.normalize_atomic_result(conn, resource, options)
+
+    if resource_object.id == "",
+      do: invalid_atomic_result("Atomic result resources must have an id")
+
+    if meta, do: %{data: resource_object, meta: meta}, else: %{data: resource_object}
+  end
+
+  defp serialize_atomic_result(_conn, _operation, _result, _options),
+    do: invalid_atomic_result("Atomic results must contain resource data or meta")
+
+  defp invalid_atomic_result(message),
+    do:
+      raise(JSONAPIPlug.Exceptions.InvalidDocument,
+        message: message,
+        reference: "https://jsonapi.org/ext/atomic/"
+      )
 
   @doc """
   Generate relationships link
